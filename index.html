@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Trip planner</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+body{margin:0;font:14px system-ui;display:flex;height:100vh}
+#side{width:380px;padding:12px;overflow:auto;box-sizing:border-box}
+#map{flex:1}
+.row{display:flex;gap:4px;margin:4px 0;align-items:center}.row gmp-place-autocomplete{flex:1;color-scheme:light}.row .stay{width:56px}
+table{border-collapse:collapse;width:100%;margin-top:10px}td,th{padding:3px 4px;border-bottom:1px solid #ddd;text-align:left}
+.hotel td{background:#fff3e0}
+small{color:#666}
+</style></head><body>
+<div id="side">
+  <h3>Trip planner</h3>
+  <div id="keybox">Google Maps API key <input id="key" type="password"> <button id="load">Load</button><br>
+    <small>Needs Maps JavaScript, Places API (New) and Routes API enabled. Stored in this browser only.</small></div>
+  <div id="app" hidden>
+    <small>Pick each place from the dropdown · stay hours at right (hotel = 10)</small>
+    <div id="stops"></div>
+    <button id="add">+ stop</button> <button id="addhotel">+ hotel</button>
+    <p>Break (gas/driver swap) every <input id="every" type="number" min="0" step="0.5" value="2.5" style="width:50px"> h of driving, for <input id="bmin" type="number" min="0" step="5" value="20" style="width:50px"> min<br><small>0 hours = no breaks. Resets at each stop.</small></p>
+    <p><label><input type="radio" name="mode" value="depart" checked> Depart at</label>
+       <label><input type="radio" name="mode" value="arrive"> Arrive by</label><br>
+       <input type="datetime-local" id="when"></p>
+    <button id="go">Plan</button>
+    <div id="out"></div>
+  </div>
+</div>
+<div id="map"></div>
+<script>
+const $ = s => document.querySelector(s);
+const fmt = d => d.toLocaleString([], {weekday:'short', hour:'numeric', minute:'2-digit'});
+const hm = s => { const m = Math.round(s/60); return Math.floor(m/60) + 'h ' + m%60 + 'm'; };
+let map, Route, overlays = [];
+
+// ---- stop rows (PlaceAutocompleteElement; chosen place stored on the element as ._p)
+function addRow(stay = 0, ph = 'Stop') {
+  const r = document.createElement('div'); r.className = 'row';
+  const ac = new google.maps.places.PlaceAutocompleteElement({placeholder: ph});
+  const pick = async e => { // event name differs between API versions, listen to both
+    const p = e.placePrediction ? e.placePrediction.toPlace() : e.place;
+    await p.fetchFields({fields: ['location', 'formattedAddress', 'displayName']});
+    ac._p = {loc: p.location, label: p.displayName || p.formattedAddress};
+  };
+  ac.addEventListener('gmp-select', pick); ac.addEventListener('gmp-placeselect', pick);
+  r.append(ac);
+  r.insertAdjacentHTML('beforeend', '<input class="stay" type="number" min="0" step="0.5" value="' + stay + '"><button>×</button>');
+  r.querySelector('button').onclick = () => r.remove();
+  const rows = $('#stops').children; // keep destination last
+  rows.length >= 2 ? $('#stops').insertBefore(r, rows[rows.length-1]) : $('#stops').append(r);
+}
+
+// ---- routing
+async function leg(o, d, t) {
+  const dt = new Date(Math.max(+t, Date.now() + 10*60000));
+  try {
+    const {routes} = await Route.computeRoutes({
+      origin: o, destination: d, travelMode: 'DRIVING', routingPreference: 'TRAFFIC_AWARE',
+      departureTime: dt, fields: ['path', 'legs', 'distanceMeters', 'durationMillis']
+    });
+    return routes[0];
+  } catch (e) { e.message += ' [sent departureTime=' + dt.toISOString() + ', browser now=' + new Date().toISOString() + ']'; throw e; }
+}
+
+const brk = () => ({every: +$('#every').value * 3600, min: +$('#bmin').value * 60}); // seconds
+async function run(places, stays, start) {
+  let t = start, out = [];
+  for (let i = 0; i < places.length - 1; i++) {
+    const r = await leg(places[i].loc, places[i+1].loc, t);
+    const ms = r.durationMillis ?? r.legs?.[0]?.durationMillis ?? r.staticDurationMillis ?? r.legs?.[0]?.staticDurationMillis;
+    if (!(ms > 0)) throw new Error('No duration in route; fields: ' + Object.keys(r).join(',') + ' / leg: ' + Object.keys(r.legs?.[0] || {}).join(','));
+    const secs = ms / 1000;
+    const n = brk().every ? Math.max(0, Math.ceil(secs / brk().every) - 1) : 0; // breaks in this leg
+    const arr = new Date(t.getTime() + (secs + n * brk().min)*1000);
+    out.push({r, secs, n, dep: t, arr, from: places[i], to: places[i+1], stay: stays[i+1] || 0});
+    t = new Date(arr.getTime() + (stays[i+1] || 0) * 3600e3);
+  }
+  return out;
+}
+
+async function plan() {
+  const rows = [...$('#stops').children];
+  const places = rows.map(r => r.querySelector('gmp-place-autocomplete')._p);
+  if (places.length < 2 || places.some(p => !p)) return alert('Pick every stop from the dropdown suggestions.');
+  const stays = rows.map(r => +r.querySelector('.stay').value);
+  const when = new Date($('#when').value);
+  const arriveBy = document.querySelector('[name=mode]:checked').value === 'arrive';
+  if (isNaN(when)) return alert('Set a complete date and time (including AM/PM).');
+  $('#out').textContent = 'Working…';
+  try {
+    let res;
+    if (!arriveBy) res = await run(places, stays, when);
+    else { // ponytail: 4 passes, converges to a few minutes; traffic changes with departure time
+      let start = when;
+      for (let k = 0; k < 4; k++) {
+        res = await run(places, stays, start);
+        start = new Date(start.getTime() + (when.getTime() - res.at(-1).arr.getTime()));
+      }
+    }
+    show(res);
+  } catch (e) { $('#out').textContent = 'Error: ' + e.message; console.error(e); }
+}
+
+// ---- output
+function show(res) {
+  overlays.forEach(o => o.setMap(null)); overlays = [];
+  const b = new google.maps.LatLngBounds();
+  const mark = (pos, text, color, big) => {
+    overlays.push(new google.maps.Marker({map, position: pos, label: {text, fontSize: big ? '12px' : '10px', fontWeight: 'bold'},
+      icon: {path: google.maps.SymbolPath.CIRCLE, scale: big ? 16 : 9, fillColor: color, fillOpacity: .85, strokeWeight: 1, labelOrigin: new google.maps.Point(0, big ? -22 : -14)}}));
+    b.extend(pos);
+  };
+  let html = '<table><tr><th>Stop</th><th>Arrive</th><th>Leave</th></tr>', total = 0;
+  html += '<tr><td>' + res[0].from.label + '</td><td></td><td>' + fmt(res[0].dep) + '</td></tr>';
+  mark(res[0].from.loc, fmt(res[0].dep), '#2e7d32', true);
+  res.forEach((x, i) => {
+    total += x.secs;
+    overlays.push(new google.maps.Polyline({map, path: x.r.path.map(p => ({lat: p.lat, lng: p.lng})), strokeColor: '#1a73e8', strokeWeight: 4}));
+    // hourly "where am I" markers: walk steps, scale static step time to traffic-aware total
+    const steps = x.r.legs[0].steps, sum = steps.reduce((a, s) => a + s.durationMillis, 0) / 1000;
+    const k = sum ? x.secs / sum : 1, B = brk();
+    // clock time after s seconds of driving, including breaks already taken
+    const clk = s => new Date(x.dep.getTime() + (s + (B.every ? Math.min(x.n, Math.floor(s / B.every)) * B.min : 0))*1000);
+    let c = 0, next = 3600, nb = B.every, nbreaks = 0;
+    for (const s of steps) {
+      c += s.durationMillis / 1000 * k;
+      while (c >= next) { mark(s.endLocation, fmt(clk(next)), '#90caf9'); next += 3600; }
+      while (B.every && nbreaks < x.n && c >= nb) { // break: arrive, stay B.min
+        mark(s.endLocation, '⛽ ' + fmt(clk(nb)), '#ce93d8', true); nb += B.every; nbreaks++;
+      }
+    }
+    const last = i === res.length - 1, hotel = x.stay > 0 && !last;
+    const leave = new Date(x.arr.getTime() + x.stay*3600e3);
+    html += '<tr class="' + (hotel ? 'hotel' : '') + '"><td>' + x.to.label + '<br><small>' + (x.r.distanceMeters/1609.34).toFixed(0) + ' mi · ' + hm(x.secs) + ' drive' + (x.n ? ' + ' + x.n + ' break' + (x.n > 1 ? 's' : '') : '') + '</small></td><td>' + fmt(x.arr) + '</td><td>' + (last ? '' : fmt(leave)) + '</td></tr>';
+    mark(x.to.loc, fmt(x.arr), hotel ? '#ffb74d' : last ? '#c62828' : '#ffd54f', true);
+  });
+  $('#out').innerHTML = html + '</table><p>Total driving: ' + hm(total) + '<br><small>Light-blue circles = where you are each driving hour. Traffic-aware.</small></p>';
+  map.fitBounds(b);
+}
+
+// ---- bootstrap
+async function init() {
+  ({Route} = await google.maps.importLibrary('routes'));
+  await google.maps.importLibrary('places');
+  map = new google.maps.Map($('#map'), {center: {lat: 39, lng: -98}, zoom: 4});
+  $('#keybox').hidden = true; $('#app').hidden = false;
+  const d = new Date(Date.now() + 86400e3); d.setHours(7, 0, 0, 0);
+  $('#when').value = new Date(d - d.getTimezoneOffset()*60000).toISOString().slice(0, 16);
+  addRow(0, 'Start'); addRow(0, 'Destination');
+  $('#add').onclick = () => addRow();
+  $('#addhotel').onclick = () => addRow(10, 'Hotel');
+  $('#go').onclick = plan;
+}
+window.gm_authFailure = () => { $('#keybox').hidden = false; $('#keybox').insertAdjacentHTML('beforeend', '<p style="color:#c00">Google rejected the key (billing off, API not enabled, or referrer restriction). See the console (F12) for the error code.</p>'); };
+function load(k) {
+  localStorage.mapsKey = k;
+  const s = document.createElement('script');
+  s.src = 'https://maps.googleapis.com/maps/api/js?key=' + encodeURIComponent(k) + '&callback=init';
+  s.onerror = () => alert('Could not load Google Maps script (offline or blocked?).');
+  document.head.append(s);
+}
+$('#load').onclick = () => load($('#key').value.trim());
+if (localStorage.mapsKey) load(localStorage.mapsKey);
+</script>
+</body></html>
