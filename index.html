@@ -2,28 +2,58 @@
 <html><head><meta charset="utf-8"><title>Trip planner</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
-body{margin:0;font:14px system-ui;display:flex;height:100vh}
-#side{width:380px;padding:12px;overflow:auto;box-sizing:border-box}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;font:14px system-ui;display:flex;height:100vh;height:100dvh}
+#side{width:400px;flex:none;display:flex;flex-direction:column;min-height:0;border-right:1px solid #ddd}
+#scroll{flex:1;min-height:0;overflow-y:auto;padding:12px}
 #map{flex:1}
-.row{display:flex;gap:4px;margin:4px 0;align-items:center}.row gmp-place-autocomplete{flex:1;color-scheme:light}.row .stay{width:56px}
-table{border-collapse:collapse;width:100%;margin-top:10px}td,th{padding:3px 4px;border-bottom:1px solid #ddd;text-align:left}
+h3{margin:0 0 8px}
+button{font:inherit;padding:6px 10px;border:1px solid #bbb;border-radius:6px;background:#f6f6f6;cursor:pointer}
+button:disabled{opacity:.45;cursor:default}
+.row{border:1px solid #ddd;border-radius:8px;padding:8px;margin:8px 0}
+.row gmp-place-autocomplete{display:block;width:100%;color-scheme:light}
+.row .picked{margin:4px 0;font-weight:600}
+.row .picked:empty{display:none}
+.ctl{display:flex;gap:4px;align-items:center;margin-top:6px}
+.ctl label{margin-right:auto}
+.ctl input{width:60px}
+details{margin:10px 0}summary{cursor:pointer}
+#foot{display:flex;gap:6px;padding:10px 12px;border-top:1px solid #ddd;background:#fff}
+#go{flex:1;background:#1a73e8;border-color:#1a73e8;color:#fff;font-weight:600}
+table{border-collapse:collapse;width:100%;margin-top:10px}td,th{padding:4px;border-bottom:1px solid #ddd;text-align:left;vertical-align:top}
 .hotel td{background:#fff3e0}
 small{color:#666}
+@media (max-width:700px){
+  body{display:block;height:auto}
+  #map{height:45vh}
+  #side{width:auto;border:0}
+  #scroll{overflow:visible}
+  #foot{position:sticky;bottom:0}
+}
 </style></head><body>
 <div id="side">
-  <h3>Trip planner</h3>
-  <div id="keybox">Google Maps API key <input id="key" type="password"> <button id="load">Load</button><br>
-    <small>Needs Maps JavaScript, Places API (New) and Routes API enabled. Stored in this browser only.</small></div>
-  <div id="app" hidden>
-    <small>Pick each place from the dropdown · stay hours at right (hotel = 10)</small>
-    <div id="stops"></div>
-    <button id="add">+ stop</button> <button id="addhotel">+ hotel</button>
-    <p>Break (gas/driver swap) every <input id="every" type="number" min="0" step="0.5" value="2.5" style="width:50px"> h of driving, for <input id="bmin" type="number" min="0" step="5" value="20" style="width:50px"> min<br><small>0 hours = no breaks. Resets at each stop.</small></p>
-    <p><label><input type="radio" name="mode" value="depart" checked> Depart at</label>
-       <label><input type="radio" name="mode" value="arrive"> Arrive by</label><br>
-       <input type="datetime-local" id="when"></p>
+  <div id="scroll">
+    <h3>Trip planner</h3>
+    <div id="keybox">Google Maps API key <input id="key" type="password"> <button id="load">Load</button><br>
+      <small>Needs Maps JavaScript, Places API (New) and Routes API enabled. Stored in this browser only.</small></div>
+    <div id="app" hidden>
+      <small>Search each place and pick it from the dropdown. Your plan is saved in this browser.</small>
+      <div id="stops"></div>
+      <button id="add">+ Stop</button> <button id="addhotel">+ Hotel</button> <button id="clear">Clear</button>
+      <p><label><input type="radio" name="mode" value="depart" checked> Depart at</label>
+         <label><input type="radio" name="mode" value="arrive"> Arrive by</label><br>
+         <input type="datetime-local" id="when"></p>
+      <details><summary>Breaks (gas / driver swap)</summary>
+        <p>Every <input id="every" type="number" min="0" step="0.5" value="2.5" style="width:60px"> h of driving, for <input id="bmin" type="number" min="0" step="5" value="20" style="width:60px"> min<br><small>0 hours = no breaks. Resets at each stop.</small></p>
+      </details>
+      <div id="out"></div>
+    </div>
+  </div>
+  <div id="foot" hidden>
     <button id="go">Plan</button>
-    <div id="out"></div>
+    <button id="copy" disabled title="Copy the plan as instructions for an AI agent">Copy for AI</button>
+    <button id="dl" disabled>Download .md</button>
   </div>
 </div>
 <div id="map"></div>
@@ -31,23 +61,55 @@ small{color:#666}
 const $ = s => document.querySelector(s);
 const fmt = d => d.toLocaleString([], {weekday:'short', hour:'numeric', minute:'2-digit'});
 const hm = s => { const m = Math.round(s/60); return Math.floor(m/60) + 'h ' + m%60 + 'm'; };
-let map, Route, overlays = [];
+let map, Route, overlays = [], md = '';
 
-// ---- stop rows (PlaceAutocompleteElement; chosen place stored on the element as ._p)
-function addRow(stay = 0, ph = 'Stop') {
+// ---- stop rows (chosen place stored on the row as ._p)
+function addRow(stay = 0, ph = 'Stop', p) {
   const r = document.createElement('div'); r.className = 'row';
   const ac = new google.maps.places.PlaceAutocompleteElement({placeholder: ph});
+  const picked = document.createElement('div'); picked.className = 'picked';
+  const set = p => { r._p = p; picked.textContent = p ? '✓ ' + p.label : ''; };
   const pick = async e => { // event name differs between API versions, listen to both
-    const p = e.placePrediction ? e.placePrediction.toPlace() : e.place;
-    await p.fetchFields({fields: ['location', 'formattedAddress', 'displayName']});
-    ac._p = {loc: p.location, label: p.displayName || p.formattedAddress};
+    const x = e.placePrediction ? e.placePrediction.toPlace() : e.place;
+    await x.fetchFields({fields: ['location', 'formattedAddress', 'displayName']});
+    set({loc: x.location.toJSON(), label: x.displayName || x.formattedAddress, addr: x.formattedAddress});
+    changed();
   };
   ac.addEventListener('gmp-select', pick); ac.addEventListener('gmp-placeselect', pick);
-  r.append(ac);
-  r.insertAdjacentHTML('beforeend', '<input class="stay" type="number" min="0" step="0.5" value="' + stay + '"><button>×</button>');
-  r.querySelector('button').onclick = () => r.remove();
-  const rows = $('#stops').children; // keep destination last
-  rows.length >= 2 ? $('#stops').insertBefore(r, rows[rows.length-1]) : $('#stops').append(r);
+  r.append(ac, picked);
+  r.insertAdjacentHTML('beforeend', '<div class="ctl"><label>Stay <input class="stay" type="number" min="0" step="0.5"> h</label><button title="Move up">↑</button><button title="Move down">↓</button><button title="Remove">×</button></div>');
+  r.querySelector('.stay').value = stay;
+  const [up, down, del] = r.querySelectorAll('button');
+  up.onclick = () => { r.previousElementSibling?.before(r); changed(); };
+  down.onclick = () => { r.nextElementSibling?.after(r); changed(); };
+  del.onclick = () => { r.remove(); changed(); };
+  set(p);
+  return r;
+}
+const insertRow = r => { // new stops go before the destination
+  const rows = $('#stops').children;
+  rows.length >= 2 ? rows[rows.length-1].before(r) : $('#stops').append(r);
+  r.scrollIntoView({block: 'nearest'});
+  changed();
+};
+
+// ---- saved plan
+function changed() { // any edit saves, and makes the last result stale
+  md = ''; $('#copy').disabled = $('#dl').disabled = true;
+  localStorage.trip = JSON.stringify({
+    stops: [...$('#stops').children].map(r => ({p: r._p, stay: +r.querySelector('.stay').value})),
+    every: $('#every').value, bmin: $('#bmin').value, when: $('#when').value,
+    mode: document.querySelector('[name=mode]:checked').value
+  });
+}
+function restore() {
+  let t; try { t = JSON.parse(localStorage.trip); } catch { }
+  if (t) {
+    $('#every').value = t.every; $('#bmin').value = t.bmin; $('#when').value = t.when;
+    document.querySelector('[name=mode][value=' + t.mode + ']').checked = true;
+  }
+  const stops = t?.stops?.length >= 2 ? t.stops : [{stay: 0}, {stay: 0}];
+  stops.forEach((x, i) => $('#stops').append(addRow(x.stay, i === 0 ? 'Start' : i === stops.length - 1 ? 'Destination' : 'Stop', x.p)));
 }
 
 // ---- routing
@@ -80,7 +142,7 @@ async function run(places, stays, start) {
 
 async function plan() {
   const rows = [...$('#stops').children];
-  const places = rows.map(r => r.querySelector('gmp-place-autocomplete')._p);
+  const places = rows.map(r => r._p);
   if (places.length < 2 || places.some(p => !p)) return alert('Pick every stop from the dropdown suggestions.');
   const stays = rows.map(r => +r.querySelector('.stay').value);
   const when = new Date($('#when').value);
@@ -98,6 +160,7 @@ async function plan() {
       }
     }
     show(res);
+    $('#out').scrollIntoView({behavior: 'smooth'});
   } catch (e) { $('#out').textContent = 'Error: ' + e.message; console.error(e); }
 }
 
@@ -122,11 +185,14 @@ function show(res) {
     // clock time after s seconds of driving, including breaks already taken
     const clk = s => new Date(x.dep.getTime() + (s + (B.every ? Math.min(x.n, Math.floor(s / B.every)) * B.min : 0))*1000);
     let c = 0, next = 3600, nb = B.every, nbreaks = 0;
+    x.breaks = [];
     for (const s of steps) {
       c += s.durationMillis / 1000 * k;
       while (c >= next) { mark(s.endLocation, fmt(clk(next)), '#90caf9'); next += 3600; }
       while (B.every && nbreaks < x.n && c >= nb) { // break: arrive, stay B.min
-        mark(s.endLocation, '⛽ ' + fmt(clk(nb)), '#ce93d8', true); nb += B.every; nbreaks++;
+        mark(s.endLocation, '⛽ ' + fmt(clk(nb)), '#ce93d8', true);
+        const q = s.endLocation, num = v => typeof v === 'function' ? v.call(q) : v;
+        x.breaks.push({at: clk(nb), lat: num(q.lat), lng: num(q.lng)}); nb += B.every; nbreaks++;
       }
     }
     const last = i === res.length - 1, hotel = x.stay > 0 && !last;
@@ -136,6 +202,37 @@ function show(res) {
   });
   $('#out').innerHTML = html + '</table><p>Total driving: ' + hm(total) + '<br><small>Light-blue circles = where you are each driving hour. Traffic-aware.</small></p>';
   map.fitBounds(b);
+  md = toMarkdown(res, total);
+  $('#copy').disabled = $('#dl').disabled = false;
+}
+
+// ---- export
+function toMarkdown(res, total) {
+  const day = d => d.toLocaleString('en-US', {weekday:'short', month:'short', day:'numeric', year:'numeric', hour:'numeric', minute:'2-digit'});
+  const cell = v => String(v ?? '').replace(/\|/g, '\\|');
+  const row = (...c) => '| ' + c.map(cell).join(' | ') + ' |';
+  const B = brk(), first = res[0];
+  const lines = [
+    'Update the markdown file for this trip with the driving plan below. Replace its "Driving plan" section if it has one, otherwise add it. Leave the rest of the file unchanged. If you do not know which file that is, ask.',
+    '',
+    '## Driving plan',
+    '',
+    'Times are in ' + Intl.DateTimeFormat().resolvedOptions().timeZone + ' time, including stops in other time zones. Traffic estimates as of ' + day(new Date()) + '.',
+    '',
+    'Total driving: ' + hm(total) + '. Breaks: ' + (B.every && B.min ? B.min / 60 + ' min every ' + B.every / 3600 + ' h of driving' : 'none') + '.',
+    '',
+    row('Stop', 'Address', 'Leg', 'Arrive', 'Leave', 'Stay'),
+    row('---', '---', '---', '---', '---', '---'),
+    row(first.from.label, first.from.addr, '', '', day(first.dep), '')
+  ];
+  res.forEach((x, i) => {
+    const last = i === res.length - 1;
+    lines.push(row(x.to.label, x.to.addr, (x.r.distanceMeters/1609.34).toFixed(0) + ' mi, ' + hm(x.secs), day(x.arr),
+      last ? '' : day(new Date(x.arr.getTime() + x.stay*3600e3)), last || !x.stay ? '' : x.stay + ' h'));
+  });
+  const br = res.flatMap(x => x.breaks.map(k => '- ' + day(k.at) + ', between ' + x.from.label + ' and ' + x.to.label + ' (near ' + k.lat.toFixed(4) + ', ' + k.lng.toFixed(4) + ')'));
+  if (br.length) lines.push('', '### Breaks', '', ...br);
+  return lines.join('\n') + '\n';
 }
 
 // ---- bootstrap
@@ -146,10 +243,22 @@ async function init() {
   $('#keybox').hidden = true; $('#app').hidden = false;
   const d = new Date(Date.now() + 86400e3); d.setHours(7, 0, 0, 0);
   $('#when').value = new Date(d - d.getTimezoneOffset()*60000).toISOString().slice(0, 16);
-  addRow(0, 'Start'); addRow(0, 'Destination');
-  $('#add').onclick = () => addRow();
-  $('#addhotel').onclick = () => addRow(10, 'Hotel');
+  restore();
+  $('#foot').hidden = false;
+  $('#add').onclick = () => insertRow(addRow(0));
+  $('#addhotel').onclick = () => insertRow(addRow(10, 'Hotel'));
+  $('#clear').onclick = () => { if (confirm('Clear all stops?')) { delete localStorage.trip; location.reload(); } };
+  $('#app').addEventListener('input', e => { if (e.target.matches('input')) changed(); });
   $('#go').onclick = plan;
+  $('#copy').onclick = async () => {
+    try { await navigator.clipboard.writeText(md); $('#copy').textContent = 'Copied ✓'; setTimeout(() => $('#copy').textContent = 'Copy for AI', 1500); }
+    catch { alert('Could not copy. Use Download .md instead.'); }
+  };
+  $('#dl').onclick = () => {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([md], {type: 'text/markdown'}));
+    a.download = 'driving-plan.md'; a.click(); URL.revokeObjectURL(a.href);
+  };
 }
 window.gm_authFailure = () => { $('#keybox').hidden = false; $('#keybox').insertAdjacentHTML('beforeend', '<p style="color:#c00">Google rejected the key (billing off, API not enabled, or referrer restriction). See the console (F12) for the error code.</p>'); };
 function load(k) {
